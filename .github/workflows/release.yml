@@ -1,0 +1,218 @@
+name: release
+
+# Builds every .asi plugin in this repository from source and drafts a GitHub
+# Release holding them, every file under files/ exactly as committed, and
+# SHA256SUMS.
+#
+# The released .asi files are never uploaded by a person: they are the output
+# of the `build` job below, for the tagged commit. Three ways to check that,
+# strongest first:
+#
+#   1. Provenance. The build job signs an attestation binding each released
+#      file's sha256 to this repository, this workflow file and the commit it
+#      ran on (GitHub artifact attestations, Sigstore). With the GitHub CLI:
+#
+#          gh attestation verify <downloaded file> --repo <owner>/<repository>
+#
+#      For an .asi that means "built from that commit"; for a file from
+#      files/ it means "the file committed at that commit, unchanged".
+#
+#   2. Rebuild it. The build is reproducible (see the Makefile): the tag,
+#      built with the toolchain versions this run's log prints, gives the
+#      same sha256.
+#
+#          git checkout <tag> && make && sha256sum out/*.asi
+#
+#   3. Read the run. The Actions run for the tag prints the sha256s it built;
+#      the release's SHA256SUMS carries the same ones.
+#
+# It runs when a tag vMAJOR.MINOR.PATCH is pushed, and on demand from the
+# Actions tab ("Run workflow"), which builds and keeps the files as a run
+# artifact but attests and releases nothing. An ordinary push builds nothing.
+#
+# The release is created as a DRAFT: the files are tried in the game first,
+# and it is published by hand after that.
+#
+# This file names no plugin. It asks three things of the repository:
+#   - `make BUILD_ID=<id>` writes the plugins to out/*.asi (and no other .asi
+#     there), each a 32-bit Windows DLL with <id> compiled in as plain text;
+#   - `make clean` removes them;
+#   - files/, if present, is flat: files only, named in [A-Za-z0-9._-].
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Pinned, not ubuntu-latest: the mingw-w64 version has to hold still for
+    # the recorded toolchain to mean anything to someone rebuilding.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write         # the attestation's signing certificate
+      attestations: write     # storing the attestation
+    outputs:
+      id: ${{ steps.id.outputs.id }}
+      cc: ${{ steps.toolchain.outputs.cc }}
+      artifact: ${{ steps.id.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0          # history and tags, so a manual run can be named
+      - name: Name the build
+        id: id
+        env:
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            id="$GITHUB_REF_NAME"
+            if ! [[ $id =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::tag '$id' is not vMAJOR.MINOR.PATCH (v1.0.0)"
+              exit 1
+            fi
+          else
+            id="$(git describe --tags --always)"
+          fi
+          echo "build id: $id"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "artifact=$REPO_NAME-$id" >> "$GITHUB_OUTPUT"
+      - name: Install mingw-w64 (32-bit) and record the toolchain
+        id: toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-i686 make
+          cc="$(i686-w64-mingw32-gcc --version | sed -n 1p)"
+          echo "$cc"
+          echo "cc=$cc" >> "$GITHUB_OUTPUT"
+          dpkg-query -W -f '${Package} ${Version}\n' \
+            gcc-mingw-w64-i686 gcc-mingw-w64-i686-win32 gcc-mingw-w64-base \
+            binutils-mingw-w64-i686 mingw-w64-i686-dev mingw-w64-common
+      - name: Build
+        env:
+          ID: ${{ steps.id.outputs.id }}
+        run: make BUILD_ID="$ID"
+      - name: Check each output is a 32-bit Windows DLL carrying the build id
+        env:
+          ID: ${{ steps.id.outputs.id }}
+        run: |
+          shopt -s nullglob
+          asis=(out/*.asi)
+          if [ ${#asis[@]} -eq 0 ]; then
+            echo "::error::make wrote no out/*.asi"
+            exit 1
+          fi
+          for f in "${asis[@]}"; do
+            file "$f"
+            file "$f" | grep -E 'PE32 executable.*\(DLL\)' | grep -q -E 'Intel (80386|i386)'
+            if ! grep -a -q -F -- "$ID" "$f"; then
+              echo "::error::build id $ID is not in $f"
+              exit 1
+            fi
+          done
+          echo "build id $ID found in ${#asis[@]} file(s)"
+      - name: Build a second time and require the same bytes
+        env:
+          ID: ${{ steps.id.outputs.id }}
+        run: |
+          first="$RUNNER_TEMP/first"
+          mkdir "$first" && cp out/*.asi "$first/"
+          make clean
+          make BUILD_ID="$ID"
+          a=("$first"/*.asi)
+          b=(out/*.asi)
+          if [ ${#a[@]} != ${#b[@]} ]; then
+            echo "::error::the second build wrote ${#b[@]} .asi file(s), the first ${#a[@]}"
+            exit 1
+          fi
+          for f in "${a[@]}"; do
+            if ! cmp "$f" "out/$(basename "$f")"; then
+              echo "::error::the build is not reproducible: $(basename "$f") differs between two builds"
+              exit 1
+            fi
+          done
+          sha256sum out/*.asi
+      - name: Gather the release files and checksum them
+        run: |
+          shopt -s nullglob
+          mkdir dist
+          cp out/*.asi dist/
+          for p in files/*; do
+            n="$(basename "$p")"
+            if [ ! -f "$p" ] || [ -L "$p" ]; then
+              echo "::error::files/$n is not a plain file: release files are flat"
+              exit 1
+            fi
+            if ! [[ $n =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::files/$n: use only letters, digits, . _ - in the name"
+              exit 1
+            fi
+            if [ -e "dist/$n" ] || [ "$n" = SHA256SUMS ]; then
+              echo "::error::files/$n collides with another release file"
+              exit 1
+            fi
+            cp "$p" dist/
+          done
+          (cd dist && sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS")
+          mv "$RUNNER_TEMP/SHA256SUMS" dist/SHA256SUMS
+          cat dist/SHA256SUMS
+      - name: Attest provenance of every release file (tags only)
+        if: github.ref_type == 'tag'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ${{ steps.id.outputs.artifact }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write         # creating the draft release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: dist
+      - name: Check the files against their checksums
+        run: cd dist && sha256sum -c SHA256SUMS
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          CC_LINE: ${{ needs.build.outputs.cc }}
+        run: |
+          {
+            echo "Built from commit \`${GITHUB_SHA}\` by [this workflow run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}). No file here was uploaded by hand."
+            echo
+            echo "**Verify a downloaded file** (GitHub CLI):"
+            echo '```'
+            for f in dist/*; do
+              n="$(basename "$f")"
+              [ "$n" = SHA256SUMS ] || echo "gh attestation verify $n --repo ${GITHUB_REPOSITORY}"
+            done
+            echo '```'
+            echo
+            echo "**Or rebuild it.** Compiler: \`${CC_LINE}\` on ubuntu-24.04 (the run's log has the exact package versions)."
+            echo '```'
+            echo "git checkout ${GITHUB_REF_NAME} && make && sha256sum out/*.asi"
+            echo '```'
+            echo
+            echo "**SHA256SUMS**"
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+          } > "$RUNNER_TEMP/body.md"
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "$REPO_NAME $GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/body.md" \
+            dist/*
