@@ -3,7 +3,7 @@
 
 This mod allows Sims to be aged to the infant life stage with cheats.
 
-Download from the [releases page](https://github.com/ran-amok/ts2-infant-face-slider-unlock/releases).
+Download from the [releases page](https://github.com/ran-amok/ts2-set-age-baby/releases).
 
 Created with Claude Code. ASI compiled from source through GitHub Actions.
 
